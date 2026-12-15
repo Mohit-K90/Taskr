@@ -1,0 +1,22 @@
+[package]
+name = "taskr"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight, feature-dense task manager with a bloat hunter"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
+egui_extras = { version = "0.31", default-features = false }
+sysinfo = { version = "0.33", default-features = false, features = ["system"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation", "Win32_Security", "Win32_System_Threading", "Win32_System_ProcessStatus",
+] }
+
+[profile.release]
+opt-level = 3
+panic = "abort"
+strip = true
+codegen-units = 16
+# NOTE: lto left off on purpose: fat LTO of egui on 1 core exceeds the 300s tool limit.
