@@ -12,10 +12,13 @@ Process table (virtualised, sortable, filter, group-by-name, disk R/W, age, path
 suspend / resume / priority / open location / copy path, Del key, critical-process protection, admin indicator + relaunch,
 Performance tab (CPU+RAM graphs, per-core, top CPU/RAM), Bloat Hunter (known DB + idle-memory-hog heuristic,
 risk tags, select safe, clear / trim / ignore (persisted to taskr_ignore.txt next to exe), optional service disable, confirm dialog),
-Trim-all-RAM button.
+Trim-all-RAM button, themed dashboard with live metric cards, high-usage and bloat quick filters, CSV export of the visible process list,
+and critical-process protection when ending a process tree.
 
-## NOT tested
-Built by cross-compiling on Linux; never run on a real Windows box. First thing to do: run it, check for UI glitches.
+## Validation
+- `cargo test` passes the quick-filter and CSV-export tests.
+- Native Windows `cargo build --release` succeeds; packaged executable: `dist\Taskr.exe`.
+- The GUI has not been manually exercised in a live Windows desktop session.
 
 ## Ideas / TODO
 - Per-process GPU, network, and disk graphs; startup-apps manager; services tab (sc query)
@@ -26,5 +29,4 @@ Built by cross-compiling on Linux; never run on a real Windows box. First thing 
 - Save settings (thresholds, refresh rate) to disk
 
 ## Build
-Cross (Linux): rust + `x86_64-pc-windows-gnu` target + gcc-mingw-w64-x86-64 (posix alternative), then `cargo build --release`
-(.cargo/config.toml already sets target+linker). Native Windows: delete .cargo/config.toml, `cargo build --release`.
+Native Windows: run `cargo build --release` from `taskr-source\taskr`; Cargo writes `target\release\taskr.exe`.
