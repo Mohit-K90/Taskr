@@ -68,6 +68,23 @@ enum Col {
     Status,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ProcFilter {
+    All,
+    HighUsage,
+    Flagged,
+}
+
+impl ProcFilter {
+    fn matches(self, row: &Row, flagged: &HashSet<String>) -> bool {
+        match self {
+            Self::All => true,
+            Self::HighUsage => row.cpu >= 5.0 || row.mem >= 512 * 1024 * 1024,
+            Self::Flagged => flagged.contains(&row.lname),
+        }
+    }
+}
+
 enum Act {
     Kill(Vec<u32>),
     KillTree(u32),
@@ -99,6 +116,7 @@ struct App {
     // ui state
     tab: Tab,
     filter: String,
+    proc_filter: ProcFilter,
     group: bool,
     sort: Col,
     asc: bool,
@@ -149,6 +167,7 @@ impl App {
             flagged: HashSet::new(),
             tab: Tab::Procs,
             filter: String::new(),
+            proc_filter: ProcFilter::All,
             group: false,
             sort: Col::Cpu,
             asc: false,
@@ -308,6 +327,10 @@ impl App {
         self.sys.process(Pid::from_u32(pid)).map(|p| p.memory()).unwrap_or(0)
     }
 
+    fn has_critical(&self, pids: &[u32]) -> bool {
+        self.rows.iter().any(|r| pids.contains(&r.pid) && known::is_critical(&r.lname))
+    }
+
     fn kill_pids(&mut self, pids: &[u32]) -> (usize, usize, u64) {
         let (mut ok, mut bad, mut freed) = (0, 0, 0);
         for &pid in pids {
@@ -342,8 +365,7 @@ impl App {
     fn apply(&mut self, a: Act) {
         match a {
             Act::Kill(pids) => {
-                let crit = self.rows.iter().any(|r| pids.contains(&r.pid) && known::is_critical(&r.lname));
-                if crit && !self.force_critical {
+                if self.has_critical(&pids) && !self.force_critical {
                     self.status = "Protected system process - enable 'Allow ending critical processes' in the top bar to override.".into();
                     return;
                 }
@@ -352,6 +374,10 @@ impl App {
             }
             Act::KillTree(pid) => {
                 let tree = self.descendants(pid);
+                if self.has_critical(&tree) && !self.force_critical {
+                    self.status = "Process tree includes a protected system process - enable 'Allow ending critical processes' to override.".into();
+                    return;
+                }
                 let (ok, bad, freed) = self.kill_pids(&tree);
                 self.status = format!("Ended tree: {ok} killed, {bad} failed. Freed ~{}", fb(freed));
             }
@@ -423,7 +449,8 @@ impl App {
         let mut idx: Vec<usize> = (0..list.len())
             .filter(|&i| {
                 let r = &list[i];
-                f.is_empty() || r.lname.contains(&f) || r.pid.to_string().contains(&f) || r.exe.to_lowercase().contains(&f)
+                self.proc_filter.matches(r, &self.flagged)
+                    && (f.is_empty() || r.lname.contains(&f) || r.pid.to_string().contains(&f) || r.exe.to_lowercase().contains(&f))
             })
             .collect();
         let s = self.sort;
@@ -447,6 +474,37 @@ impl App {
 
 // ───────────────────────────── ui ─────────────────────────────
 
+fn apply_theme(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.window_fill = Color32::from_rgb(18, 24, 35);
+    visuals.panel_fill = Color32::from_rgb(14, 19, 29);
+    visuals.faint_bg_color = Color32::from_rgb(25, 33, 47);
+    visuals.extreme_bg_color = Color32::from_rgb(9, 13, 21);
+    visuals.hyperlink_color = Color32::from_rgb(100, 205, 190);
+    visuals.selection.bg_fill = Color32::from_rgb(31, 83, 91);
+    visuals.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(91, 220, 195));
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(30, 39, 54);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(42, 57, 75);
+    visuals.widgets.active.bg_fill = Color32::from_rgb(33, 107, 101);
+    ctx.set_visuals(visuals);
+    ctx.style_mut(|style| {
+        style.spacing.item_spacing = Vec2::new(10.0, 8.0);
+        style.spacing.button_padding = Vec2::new(10.0, 6.0);
+        style.spacing.interact_size.y = 28.0;
+    });
+}
+
+fn metric_card(ui: &mut egui::Ui, title: &str, value: &str, detail: &str, color: Color32) {
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.set_width(150.0);
+        ui.vertical(|ui| {
+            ui.label(RichText::new(title).small().strong().weak());
+            ui.label(RichText::new(value).size(18.0).strong().color(color));
+            ui.label(RichText::new(detail).small().weak());
+        });
+    });
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _f: &mut eframe::Frame) {
         if self.force || self.last.elapsed().as_millis() as u64 >= self.refresh_ms {
@@ -460,42 +518,61 @@ impl eframe::App for App {
         }
         let mut act: Option<Act> = None;
 
-        // top bar
+        // Header, live summary, and global controls.
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.horizontal(|ui| {
+                ui.label(RichText::new("TASKR").size(21.0).strong().color(Color32::from_rgb(91, 220, 195)));
+                ui.label(RichText::new("PROCESS CONTROL").small().weak());
+                ui.separator();
                 ui.selectable_value(&mut self.tab, Tab::Procs, "Processes");
                 ui.selectable_value(&mut self.tab, Tab::Perf, "Performance");
                 let n = self.findings.len();
-                let tot: u64 = self.findings.iter().map(|f| f.mem).sum();
-                let t = if n > 0 { format!("Bloat Hunter ({n} - {})", fb(tot)) } else { "Bloat Hunter".to_string() };
-                ui.selectable_value(&mut self.tab, Tab::Bloat, RichText::new(t).color(if n > 0 { Color32::from_rgb(255, 170, 60) } else { ui.visuals().text_color() }));
-                ui.separator();
-                ui.add(egui::Slider::new(&mut self.refresh_ms, 250..=5000).text("ms refresh").logarithmic(true));
-                if ui.button("Trim all RAM").on_hover_text("Flush every process's working set to standby. Nothing is killed.").clicked() {
-                    self.trim_all();
-                }
-                ui.checkbox(&mut self.force_critical, "Allow ending critical processes");
+                let tab_label = if n > 0 { format!("Bloat Hunter  {n}") } else { "Bloat Hunter".to_string() };
+                let tab_color = if n > 0 { Color32::from_rgb(255, 185, 90) } else { ui.visuals().text_color() };
+                ui.selectable_value(&mut self.tab, Tab::Bloat, RichText::new(tab_label).color(tab_color));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.admin {
-                        ui.label(RichText::new("ADMIN").color(Color32::from_rgb(90, 200, 120)).strong());
+                        ui.label(RichText::new("●  ADMIN").color(Color32::from_rgb(100, 220, 145)).strong());
                     } else if ui.button("Relaunch as admin").on_hover_text("Needed to see/kill every process").clicked() && os::relaunch_admin() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 });
             });
+            ui.add_space(6.0);
             let used = self.sys.used_memory();
-            let tot = self.sys.total_memory().max(1);
+            let total = self.sys.total_memory().max(1);
+            let cpu = self.cpu_hist.back().copied().unwrap_or(0.0);
+            let bloat_mem: u64 = self.findings.iter().map(|f| f.mem).sum();
             ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("CPU {:.0}%", self.cpu_hist.back().copied().unwrap_or(0.0))).strong().color(heat(self.cpu_hist.back().copied().unwrap_or(0.0) / 100.0)));
-                ui.label(RichText::new(format!("RAM {} / {} ({:.0}%)", fb(used), fb(tot), 100.0 * used as f64 / tot as f64)).strong().color(heat(used as f32 / tot as f32)));
-                ui.label(format!("{} processes", self.rows.len()));
-                ui.label(format!("up {}", fmt_age(System::uptime())));
+                metric_card(ui, "CPU LOAD", &format!("{cpu:.0}%"), &format!("{} logical cores", self.ncpu), heat(cpu / 100.0));
+                metric_card(ui, "MEMORY", &fb(used), &format!("of {} total", fb(total)), heat(used as f32 / total as f32));
+                metric_card(ui, "PROCESSES", &self.rows.len().to_string(), &format!("uptime {}", fmt_age(System::uptime())), Color32::from_rgb(100, 190, 235));
+                let bloat_color = if bloat_mem > 0 { Color32::from_rgb(255, 185, 90) } else { Color32::from_rgb(100, 220, 145) };
+                metric_card(ui, "BLOAT SIGNALS", &self.findings.len().to_string(), &format!("{} identified", fb(bloat_mem)), bloat_color);
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("LIVE CONTROLS").small().strong().weak());
+                ui.add(egui::Slider::new(&mut self.refresh_ms, 250..=5000).text("Refresh").logarithmic(true));
+                if ui.button("Refresh now").clicked() {
+                    self.force = true;
+                }
+                if ui.button("Trim all RAM").on_hover_text("Flush working sets to standby. Processes stay running.").clicked() {
+                    self.trim_all();
+                }
+                ui.checkbox(&mut self.force_critical, "Allow critical termination");
             });
         });
 
         // bottom status
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.label(RichText::new(&self.status).small());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("●").color(Color32::from_rgb(91, 220, 195)));
+                ui.label(RichText::new(&self.status).small());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(if self.admin { "Elevated session" } else { "Standard session" }).small().weak());
+                });
+            });
         });
 
         match self.tab {
@@ -565,13 +642,27 @@ impl App {
             });
         });
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Filter by name / PID / path").desired_width(260.0));
-                if ui.button("x").clicked() {
+            let mut copy_csv = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Search name, PID, or path").desired_width(250.0));
+                if ui.button("Clear").clicked() {
                     self.filter.clear();
                 }
+                ui.separator();
+                ui.selectable_value(&mut self.proc_filter, ProcFilter::All, "All");
+                ui.selectable_value(&mut self.proc_filter, ProcFilter::HighUsage, "High usage");
+                ui.selectable_value(&mut self.proc_filter, ProcFilter::Flagged, "Bloat flagged");
                 ui.checkbox(&mut self.group, "Group by name");
+                if ui.button("Copy CSV").on_hover_text("Copy the currently filtered and sorted process list").clicked() {
+                    copy_csv = true;
+                }
             });
+            if copy_csv {
+                let indices = self.view();
+                let source = if self.group { &self.groups } else { &self.rows };
+                let visible: Vec<Row> = indices.iter().map(|&i| source[i].clone()).collect();
+                *act = Some(Act::Copy(process_csv(&visible)));
+            }
             ui.add_space(2.0);
             let view = self.view();
             let list = if self.group { &self.groups } else { &self.rows };
@@ -838,6 +929,31 @@ impl App {
 
 // ───────────────────────────── helpers ─────────────────────────────
 
+fn csv_field(value: &str) -> String {
+    format!("\"{}\"", value.replace('"', "\"\""))
+}
+
+fn process_csv(rows: &[Row]) -> String {
+    let mut csv = String::from("name,pid,instances,cpu_percent,memory_bytes,read_bytes_per_second,write_bytes_per_second,age_seconds,status,path\r\n");
+    for row in rows {
+        let pid = if row.count == 1 { row.pid.to_string() } else { String::new() };
+        csv.push_str(&format!(
+            "{},{},{},{:.2},{},{:.0},{:.0},{},{},{}\r\n",
+            csv_field(&row.name),
+            pid,
+            row.count,
+            row.cpu,
+            row.mem,
+            row.read,
+            row.write,
+            row.age,
+            csv_field(&row.status),
+            csv_field(&row.exe),
+        ));
+    }
+    csv
+}
+
 fn push(d: &mut VecDeque<f32>, v: f32) {
     if d.len() >= HIST {
         d.pop_front();
@@ -909,7 +1025,7 @@ fn graph(ui: &mut egui::Ui, data: &VecDeque<f32>, color: Color32, h: f32) {
 
 fn main() -> eframe::Result {
     let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1060.0, 680.0]).with_min_inner_size([720.0, 420.0]).with_title("Taskr"),
+        viewport: egui::ViewportBuilder::default().with_inner_size([1160.0, 760.0]).with_min_inner_size([820.0, 560.0]).with_title("Taskr"),
         renderer: eframe::Renderer::Glow,
         vsync: true,
         ..Default::default()
@@ -918,8 +1034,45 @@ fn main() -> eframe::Result {
         "Taskr",
         opts,
         Box::new(|cc| {
-            cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            apply_theme(&cc.egui_ctx);
             Ok(Box::new(App::new()))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quick_filters_match_resource_and_bloat_signals() {
+        let mut row = Row { lname: "worker.exe".into(), cpu: 1.0, mem: 600 * 1024 * 1024, ..Default::default() };
+        let flagged = HashSet::from(["worker.exe".to_string()]);
+
+        assert!(ProcFilter::HighUsage.matches(&row, &HashSet::new()));
+        assert!(ProcFilter::Flagged.matches(&row, &flagged));
+        row.mem = 100 * 1024 * 1024;
+        row.cpu = 6.0;
+        assert!(ProcFilter::HighUsage.matches(&row, &HashSet::new()));
+        assert!(!ProcFilter::Flagged.matches(&row, &HashSet::new()));
+    }
+
+    #[test]
+    fn csv_export_escapes_text_and_keeps_paths_intact() {
+        let row = Row {
+            name: "Widget, \"helper\"".into(),
+            exe: r#"C:\Program Files\Widget\worker.exe"#.into(),
+            status: "running".into(),
+            pid: 42,
+            cpu: 2.5,
+            mem: 1024,
+            count: 1,
+            ..Default::default()
+        };
+        let csv = process_csv(&[row]);
+
+        assert!(csv.contains("\"Widget, \"\"helper\"\"\""));
+        assert!(csv.contains("\"C:\\Program Files\\Widget\\worker.exe\""));
+        assert!(csv.contains("42,1,2.50,1024"));
+    }
 }
